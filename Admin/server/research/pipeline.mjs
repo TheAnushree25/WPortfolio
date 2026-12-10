@@ -3,7 +3,7 @@ import { checkArchive, checkDomain, checkEmail, checkMaps, checkSpeed, checkWebs
 import { anchorsFor, coreName, emailsIn, matchSource, phonesIn } from './anchors.mjs';
 import { FREE_MAIL, domainOf, phoneDisplay } from './input.mjs';
 import { FetchProblem, readPage, safeFetch } from './net.mjs';
-import { ProviderError, gemini, serpapi, tavily } from './providers.mjs';
+import { ProviderError, gemini, nextPacificMidnight, serpapi, tavily } from './providers.mjs';
 import { searchPlan } from './queries.mjs';
 import { EXTRACT_SYSTEM, FACT_SCHEMA, SECTION_KEYS, batches, excerpt, extractPrompt, gradeFacts } from './facts.mjs';
 import { DEFAULT_OFFERS, ONEPAGER_SCHEMA, SUMMARY_SCHEMA, cleanSummary, mergeOffers, onePagerPrompt, summaryPrompt, writerSystem } from './write.mjs';
@@ -40,9 +40,18 @@ export const WRITE_STAGES = [
 export const ACTIVE = new Set(['running', 'waiting', 'writing']);
 const LOGIN_WALLED = /(^|\.)(facebook|instagram|linkedin|x|twitter|threads)\.com$/;
 /** Pages that are apps, not text: reading them gives nothing useful. */
-const NO_TEXT = /^https?:\/\/(www\.)?(google\.[a-z.]+\/maps|maps\.google\.|maps\.app\.goo\.gl|goo\.gl\/maps|youtube\.com|youtu\.be)/i;
+const NO_TEXT = /^https?:\/\/(www\.)?(google\.[a-z.]+\/maps|maps\.google\.|maps\.app\.goo\.gl|goo\.gl\/maps|share\.google\/|g\.co\/|youtube\.com|youtu\.be)/i;
 const MAX_SOURCES = { quick: 16, thorough: 26 };
-const AI_GAP_MS = 7_000;
+/** The pause between two Gemini requests of a run: a free-plan Flash model takes about five a minute. */
+const AI_GAP_MS = 12_000;
+/** Busy answers in a row (Gemini overloaded, or a per-minute limit) before a run stops: about 45 minutes of trying. */
+const MAX_WAITS = 25;
+/** Busy answers in a row from Tavily or SerpApi before the run carries on without them. */
+const SEARCH_WAITS = 4;
+/** Times in a row one step hands its Gemini request to models not asked yet, before the usual waiting takes over. */
+const MAX_SWITCHES = 8;
+/** The pause before another Gemini model is asked, after one couldn't answer. */
+const SWITCH_GAP_MS = 3_000;
 
 const nowIso = () => new Date().toISOString();
 
@@ -50,12 +59,8 @@ export function note(run, text, kind = 'info') {
   run.log = [...(run.log ?? []), { at: nowIso(), text, kind }].slice(-160);
 }
 
-/** When Gemini's free daily allowance comes back: midnight Pacific time. */
-export function nextPacificMidnight(now = new Date()) {
-  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(now).map((part) => [part.type, part.value]));
-  const into = ((Number(parts.hour) * 60 + Number(parts.minute)) * 60 + Number(parts.second)) * 1000;
-  return new Date(now.getTime() + 86_400_000 - into + 120_000);
-}
+/** How long a run waits after its `waits`-th busy answer in a row: what the service asked for (15 seconds at least), doubling each time, two minutes at most. */
+export const busyWait = (waits, retryAfterMs = 0) => Math.min(Math.max(retryAfterMs, 15_000) * 2 ** Math.min(Math.max(waits - 1, 0), 6), 2 * 60_000);
 
 /** A new run for the Details form's input. */
 export function newRun(input, user) {
@@ -81,6 +86,9 @@ export function newRun(input, user) {
     documents: null,
     usage: { searches: 0, maps: 0, ai: 0, tokensIn: 0, tokensOut: 0, model: '' },
     tries: 0,
+    waits: 0,
+    switches: 0,
+    avoid: {},
     log: [{ at: nowIso(), text: `Research started for ${input.business}${input.city ? `, ${input.city}` : ''}.`, kind: 'info' }],
     error: '',
   };
@@ -128,6 +136,8 @@ export async function advance(run, env) {
   run.notBefore = null;
   try {
     await STEP[run.stage](run, env, now);
+    run.waits = 0;
+    run.switches = 0;
   } catch (error) {
     handleProblem(run, error, now);
   }
@@ -135,13 +145,58 @@ export async function advance(run, env) {
   return run;
 }
 
+/**
+ * The Gemini models that just failed a request, kept on the run until they
+ * have rested, so its next request starts with others: on a serverless host
+ * the next step may run on a server that doesn't remember them.
+ */
+function keepRests(run, error, now) {
+  const kept = { ...(run.avoid ?? {}), ...(error.rests ?? {}) };
+  run.avoid = Object.fromEntries(Object.entries(kept).filter(([, until]) => until > now.getTime()));
+}
+
+/** A Gemini request that failed while some models weren't asked yet is asked again in a moment, starting with those. */
+function anotherModel(run, error, now) {
+  if (error.provider !== 'Gemini' || !(error.untried > 0) || (run.switches ?? 0) >= MAX_SWITCHES) return false;
+  run.switches = (run.switches ?? 0) + 1;
+  run.notBefore = new Date(now.getTime() + SWITCH_GAP_MS).toISOString();
+  note(run, `${error.message} Asking another model.`, 'warn');
+  return true;
+}
+
+/** Google Maps and the web searches add to a run but aren't needed: when they keep failing, the run carries on without them. */
+function carryOnWithout(run, error) {
+  if (error.provider === 'SerpApi' && run.stage === 'maps') {
+    run.checks.maps = { skipped: true, error: error.message };
+    note(run, `Google Maps skipped: ${error.message}`, 'warn');
+  } else if (error.provider === 'Tavily' && run.stage === 'search') {
+    for (const item of run.plan) if (!item.done) Object.assign(item, { done: true, error: 'unavailable' });
+    note(run, `${error.message} Carrying on with what was found.`, 'warn');
+  } else return false;
+  run.waits = 0;
+  nextStage(run);
+  return true;
+}
+
 function handleProblem(run, error, now) {
   if (error instanceof ProviderError) {
+    if (error.provider === 'Gemini') keepRests(run, error, now);
+    if (anotherModel(run, error, now)) return;
+    // Busy: wait and ask again, a little longer each time, and stop (keeping everything) if it never clears.
     if (error.code === 'limit' || error.code === 'busy') {
+      run.waits = (run.waits ?? 0) + 1;
+      if (run.waits > (error.provider === 'Gemini' ? MAX_WAITS : SEARCH_WAITS)) {
+        if (carryOnWithout(run, error)) return;
+        run.status = 'failed';
+        run.error = `${error.message} The research stopped after ${MAX_WAITS} tries; everything found so far is kept. Press “Carry on” to try again.`;
+        note(run, run.error, 'error');
+        return;
+      }
+      const wait = busyWait(run.waits, error.retryAfterMs);
       run.status = 'waiting';
-      run.notBefore = new Date(now.getTime() + Math.max(error.retryAfterMs, 15_000)).toISOString();
-      run.waitReason = error.message;
-      note(run, `${error.message} Waiting ${Math.round(Math.max(error.retryAfterMs, 15_000) / 1000)} seconds.`, 'warn');
+      run.notBefore = new Date(now.getTime() + wait).toISOString();
+      run.waitReason = `${error.message}${run.waits > 1 ? ` Tried ${run.waits} times so far.` : ''}`;
+      note(run, `${error.message} Waiting ${Math.round(wait / 1000)} seconds.`, 'warn');
       return;
     }
     if (error.code === 'quota' && error.provider === 'Gemini') {
@@ -159,6 +214,7 @@ function handleProblem(run, error, now) {
         return;
       }
     }
+    if (carryOnWithout(run, error)) return;
     run.status = 'failed';
     run.error = error.message;
     note(run, error.message, 'error');
@@ -190,6 +246,7 @@ const STEP = {
         if (l.phone) run.extra.phones.push(l.phone);
         if (l.website && !run.input.website) run.extra.domains.push(domainOf(l.website));
         note(run, `Found on Google Maps (matched by ${maps.matchedBy}): ${l.title}${l.rating ? `, ${l.rating}★ from ${l.reviews} reviews` : ''}.`, 'ok');
+        if (maps.reviewsProblem) note(run, `Its reviews couldn’t be read: ${maps.reviewsProblem}`, 'warn');
       } else note(run, `Not found on Google Maps for “${maps.query}”.`, 'warn');
     } catch (error) {
       if (error instanceof ProviderError && ['quota', 'key'].includes(error.code)) {
@@ -342,13 +399,13 @@ const STEP = {
     nextStage(run);
   },
 
-  async extract(run, env) {
+  async extract(run, env, now) {
     if (!run.sources.length || run.batchIndex >= run.batches.length) return nextStage(run);
     if (!env.ai) throw new ProviderError('Gemini', 'key', 'Add a free Gemini API key in Settings → Integrations to read the pages.');
     const ids = run.batches[run.batchIndex];
     const sources = run.sources.filter((source) => ids.includes(source.id));
     try {
-      const result = await env.ai.generate({ system: EXTRACT_SYSTEM, prompt: extractPrompt(run.input, sources), schema: FACT_SCHEMA, timeout: env.aiTimeout ?? 45_000 });
+      const result = await env.ai.generate({ system: EXTRACT_SYSTEM, prompt: extractPrompt(run.input, sources), schema: FACT_SCHEMA, timeout: env.aiTimeout ?? 45_000, avoid: run.avoid });
       countAi(run, result, env);
       const facts = Array.isArray(result.data?.facts) ? result.data.facts : [];
       run.rawFacts.push(...facts);
@@ -356,13 +413,18 @@ const STEP = {
       run.batchIndex++;
       run.notBefore = new Date(Date.now() + AI_GAP_MS).toISOString();
     } catch (error) {
+      if (error instanceof ProviderError && error.provider === 'Gemini') {
+        // Another model may read these pages: handleProblem asks one before the batch is split or skipped.
+        if (error.untried > 0 && (run.switches ?? 0) < MAX_SWITCHES) throw error;
+        keepRests(run, error, now);
+      }
       if (error instanceof ProviderError && ['too_long', 'timeout'].includes(error.code) && ids.length > 1) {
         const half = Math.ceil(ids.length / 2);
         run.batches.splice(run.batchIndex, 1, ids.slice(0, half), ids.slice(half));
         note(run, 'That batch was too much for one request; splitting it.', 'warn');
         return;
       }
-      if (error instanceof ProviderError && ['too_long', 'timeout', 'blocked', 'bad_response'].includes(error.code)) {
+      if (error instanceof ProviderError && ['too_long', 'timeout', 'blocked', 'bad_response', 'bad_request'].includes(error.code)) {
         note(run, `Skipped ${sources.map((source) => source.host).join(', ')}: ${error.message}`, 'warn');
         run.batchIndex++;
         return;
@@ -391,7 +453,7 @@ const STEP = {
     const facts = run.facts.filter((fact) => fact.include);
     if (!facts.length) throw new ProviderError('Gemini', 'bad_request', 'No facts are ticked. Tick the facts the documents should use.');
     const date = new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Asia/Kolkata' });
-    const result = await env.ai.generate({ system: writerSystem(env.studio), prompt: summaryPrompt({ input: run.input, facts, offers: env.offers, checksNote: notChecked(run), date }), schema: SUMMARY_SCHEMA, temperature: 0.4, timeout: env.aiTimeout ?? 45_000 });
+    const result = await env.ai.generate({ system: writerSystem(env.studio), prompt: summaryPrompt({ input: run.input, facts, offers: env.offers, checksNote: notChecked(run), date }), schema: SUMMARY_SCHEMA, temperature: 0.4, timeout: env.aiTimeout ?? 45_000, avoid: run.avoid });
     countAi(run, result, env);
     const summary = cleanSummary(result.data ?? {}, facts);
     const monthly = env.offers.find((offer) => /month/i.test(`${offer.duration} ${offer.price}`));
@@ -410,7 +472,7 @@ const STEP = {
       note(run, 'No facts are marked as fine to show the business, so there is no one-page check.', 'warn');
     } else {
       const date = run.documents?.date ?? new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
-      const result = await env.ai.generate({ system: writerSystem(env.studio), prompt: onePagerPrompt({ input: run.input, facts, offers: env.offers, date }), schema: ONEPAGER_SCHEMA, temperature: 0.4, timeout: env.aiTimeout ?? 45_000 });
+      const result = await env.ai.generate({ system: writerSystem(env.studio), prompt: onePagerPrompt({ input: run.input, facts, offers: env.offers, date }), schema: ONEPAGER_SCHEMA, temperature: 0.4, timeout: env.aiTimeout ?? 45_000, avoid: run.avoid });
       countAi(run, result, env);
       const lead = env.offers.find((offer) => offer.lead) ?? env.offers[0];
       run.documents.onepager = { ...(result.data ?? {}), leadDuration: lead?.duration ?? '' };
@@ -425,6 +487,7 @@ function countAi(run, result, env) {
   run.usage.ai++;
   run.usage.tokensIn += result.usage?.input ?? 0;
   run.usage.tokensOut += result.usage?.output ?? 0;
+  if (result.skipped?.length) note(run, `${result.skipped.map((item) => `${item.model} ${item.why}`).join('; ')}, so ${result.model} answered.`);
   if (result.model && result.model !== run.usage.model) {
     run.usage.model = result.model;
     env.onModel?.(result.model);
@@ -437,6 +500,7 @@ function notChecked(run) {
   else if (run.checks.maps && !run.checks.maps.found) out.push('the Google Maps listing (not found)');
   if (!run.checks.website) out.push('a website (none given or found)');
   if (run.plan.some((item) => item.error === 'skipped')) out.push('some web searches (Tavily’s free searches ran out)');
+  if (run.plan.some((item) => item.error === 'unavailable')) out.push('some web searches (Tavily didn’t answer)');
   out.push('Facebook, Instagram and LinkedIn beyond what search engines show (they need signing in)', 'personal accounts and court records (left out on purpose)');
   return out.join('; ');
 }
