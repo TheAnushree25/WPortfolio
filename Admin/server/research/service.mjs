@@ -209,7 +209,8 @@ export function researchService({ store, settings, audit: record = () => {}, mod
   const asHttp = (error) => {
     if (!(error instanceof ProviderError)) return error;
     if (error.code === 'key') return new HttpError(400, 'gemini', error.message);
-    if (error.code === 'limit' || error.code === 'busy') return new HttpError(429, 'gemini_limit', 'Gemini asked to wait a moment. Try again in a minute.', { retryAfter: Math.ceil((error.retryAfterMs || 30_000) / 1000) });
+    if (error.code === 'busy') return new HttpError(429, 'gemini_busy', 'Gemini is overloaded right now: Google turns away free-plan requests first when demand is high. Try again in a minute.', { retryAfter: 60 });
+    if (error.code === 'limit') return new HttpError(429, 'gemini_limit', 'Gemini’s free per-minute limit was reached. Try again in a minute.', { retryAfter: Math.ceil((error.retryAfterMs || 60_000) / 1000) });
     if (error.code === 'quota') return new HttpError(429, 'gemini_quota', error.message);
     return new HttpError(502, 'gemini', error.message);
   };
@@ -258,10 +259,13 @@ export function researchService({ store, settings, audit: record = () => {}, mod
       const recent = store.countSince ? await store.countSince(since) : (await store.list()).filter((run) => !run.sample && run.createdAt > since).length;
       if (recent >= 25) throw new HttpError(429, 'limited', 'That’s 25 research runs in a day, enough to use up the free allowances. Try again tomorrow.');
       let input;
+      let readWithout = '';
+      let switched = '';
       if (typeof body.prompt === 'string') {
         const text = cleanText(body.prompt, { field: 'prompt', max: 3000, required: true, multiline: true });
         let fields;
         try {
+          // Read by Gemini, or by code when Gemini can't answer just now (fields.readBy), so a busy Gemini never stops a research from starting.
           fields = await readPrompt(text, geminiFor(values));
         } catch (error) {
           throw asHttp(error);
@@ -271,12 +275,26 @@ export function researchService({ store, settings, audit: record = () => {}, mod
         } catch (error) {
           if (!(error instanceof HttpError) || error.status !== 400) throw error;
           const field = error.extra?.field;
-          const message = field === 'business' ? 'Couldn’t tell which business to look up. Start with its name, e.g. “Debayan Hospital, Kashipur, Kolkata”.' : field === 'city' ? 'Add where it is (the town or area), or a phone number or website, so the right business is found.' : error.message;
+          const message =
+            fields.readBy === 'code' && ['business', 'city'].includes(field)
+              ? 'Gemini couldn’t answer just now, so the note was read without it, and the business or its town couldn’t be picked out. Write it as name, area, city (“Debayan Hospital, Kashipur, Kolkata”), or try again in a minute.'
+              : field === 'business'
+                ? 'Couldn’t tell which business to look up. Start with its name, e.g. “Debayan Hospital, Kashipur, Kolkata”.'
+                : field === 'city'
+                  ? 'Add where it is (the town or area), or a phone number or website, so the right business is found.'
+                  : error.message;
           throw badRequest(message, { field: 'prompt', understood: fields });
         }
         input.prompt = text;
+        switched = fields.switched ?? '';
+        if (fields.readBy === 'code') {
+          input.readBy = 'code';
+          readWithout = fields.problem || 'Gemini couldn’t answer just now.';
+        }
       } else input = researchInput(body);
       const run = newRun(input, user);
+      if (switched) note(run, switched);
+      if (readWithout) note(run, `${readWithout} So the note was read without Gemini: check the business and the place under “What you told us”.`, 'warn');
       await store.put(run);
       audit(user, 'research.create', `Started researching ${run.input.business}`, { target: run.id });
       drive(run.id);
@@ -312,6 +330,8 @@ export function researchService({ store, settings, audit: record = () => {}, mod
       run.error = '';
       run.notBefore = null;
       run.tries = 0;
+      run.waits = 0;
+      run.switches = 0;
       note(run, `Carried on by ${user?.name ?? 'someone'}.`);
       await store.put(run);
       drive(run.id);
@@ -387,6 +407,8 @@ export function researchService({ store, settings, audit: record = () => {}, mod
       run.error = '';
       run.notBefore = null;
       run.tries = 0;
+      run.waits = 0;
+      run.switches = 0;
       note(run, `${user?.name ?? 'Someone'} asked for the documents.`);
       await store.put(run);
       audit(user, 'research.write', `Wrote the summary and pitch for ${run.input.business}`, { target: run.id });
@@ -469,8 +491,9 @@ export function researchService({ store, settings, audit: record = () => {}, mod
         const result = await ai.generate({
           parts: [{ inlineData: { mimeType: match[1], data: match[2] } }, { text: 'This is a business or visiting card. Copy exactly what it says into the fields; leave a field empty when the card doesn’t show it. Phone numbers as printed. "city" is the town or city in the address.' }],
           schema,
-          maxTokens: 2_048,
+          maxTokens: 8_192,
           timeout: 40_000,
+          attempt: 18_000,
         });
         return result.data ?? {};
       } catch (error) {

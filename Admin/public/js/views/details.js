@@ -227,13 +227,15 @@ function understoodCard(run, canEdit) {
     ['Links', i.links.join(' · ')],
     ['Kind', INDUSTRY_LABELS[i.industry]],
   ].filter(([, value]) => value);
+  const byCode = i.readBy === 'code';
   return card(
     h(
       'details',
-      { open: ['running', 'waiting'].includes(run.status) },
-      h('summary.card-head', { style: { cursor: 'pointer', paddingBottom: '16px' } }, h('h2', 'What you told us'), h('span.small.muted', 'and how it was read')),
+      { open: byCode || ['running', 'waiting'].includes(run.status) },
+      h('summary.card-head', { style: { cursor: 'pointer', paddingBottom: '16px' } }, h('h2', 'What you told us'), h('span.small.muted', byCode ? 'and how it was read without Gemini' : 'and how it was read')),
       h(
         'div.card-body.stack',
+        byCode && notice('Gemini couldn’t answer when this started (it was overloaded or at a free limit), so the note was read without it. Check the business and the place below; if either is wrong, use “Fix and look up again”.', { kind: 'warning', glyph: 'alert' }),
         h('blockquote', { style: { margin: '0', padding: '10px 14px', borderLeft: '3px solid var(--line-strong)', color: 'var(--text-2)', whiteSpace: 'pre-wrap' } }, i.prompt),
         h('dl.kv', rows.flatMap(([label, value]) => [h('dt', label), h('dd', value)])),
         canEdit && h('div', button('Fix and look up again', { small: true, glyph: 'pencil', href: `/details?prompt=${encodeURIComponent(i.prompt)}` })),

@@ -1,10 +1,14 @@
+import crypto from 'node:crypto';
+
 /**
  * The three free services the research uses, each a thin client over fetch:
  * Gemini (Google AI Studio's free tier) reads the sources and writes the
  * documents, Tavily searches the web, SerpApi reads Google Maps. Each says
  * what went wrong in words the Details page can show, and marks the answers
- * that mean “wait and try again”: a per-minute limit (retryAfterMs) or a
- * daily or monthly allowance that has run out (untilReset).
+ * that mean “wait and try again”: an overloaded service or a per-minute limit
+ * (retryAfterMs), or a daily or monthly allowance that has run out
+ * (untilReset). Gemini offers several free models, each with its own capacity
+ * and allowance: whatever stops one of them answering, the next is asked.
  */
 
 export class ProviderError extends Error {
@@ -39,6 +43,89 @@ async function request(provider, fetchImpl, url, init, timeout) {
 /* ------------------------------------------------------------------ Gemini */
 
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+/** The most models one request asks; a run then asks again in a moment, starting with the ones not asked yet. */
+const MODELS_PER_REQUEST = 6;
+/** Answers no other model would change: the key, or the account behind it, is refused. */
+const STOP_AT_ONCE = new Set(['key', 'account']);
+/** Google's own names for its newest Flash and Flash-Lite, asked when its list of models can't be had. */
+const FALLBACK_MODELS = ['gemini-flash-latest', 'gemini-flash-lite-latest'];
+const BUSY_WHY = ' Google turns away free-plan requests first when demand is high; it usually passes within minutes.';
+
+/** When Gemini's free daily allowance comes back: midnight Pacific time. */
+export function nextPacificMidnight(now = new Date()) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(now).map((part) => [part.type, part.value]));
+  const into = ((Number(parts.hour) * 60 + Number(parts.minute)) * 60 + Number(parts.second)) * 1000;
+  return new Date(now.getTime() + 86_400_000 - into + 120_000);
+}
+
+/**
+ * Models that just failed a request, so the next request on this server
+ * starts with another one. Each is asked last until it has rested: a minute
+ * or three when it was overloaded, slow, out of reach or at its per-minute
+ * limit, five minutes when its answer couldn't be used, until midnight
+ * Pacific when today's free allowance is used up, six hours when it isn't
+ * open to this key. Kept in memory only; a run keeps its own copy too
+ * (`avoid`), because on a serverless host its next step may run on another
+ * server.
+ */
+const resting = new Map();
+
+function restUntil(problem, now = Date.now()) {
+  if (problem.code === 'quota') return nextPacificMidnight(new Date(now)).getTime();
+  if (problem.code === 'model') return now + 6 * 3_600_000;
+  if (problem.code === 'limit') return now + Math.max(problem.retryAfterMs || 0, 60_000);
+  if (problem.code === 'network') return now + 60_000;
+  if (problem.code === 'busy' || problem.code === 'timeout') return now + 3 * 60_000;
+  return now + 5 * 60_000;
+}
+
+/** How long until a model may be asked first again (0: now), by this server's memory or the run's (`avoid`: model → time). */
+const restLeft = (name, avoid, now) => Math.max(0, (resting.get(name) ?? 0) - now, (Number(avoid?.[name]) || 0) - now);
+
+/** The models in the order to ask them: the usual order, the resting ones last (the soonest back first). */
+function askOrder(list, avoid, now = Date.now()) {
+  return [...list].sort((a, b) => restLeft(a, avoid, now) - restLeft(b, avoid, now));
+}
+
+/** How one model failed a request, in a few words. */
+const awayWords = (problem) =>
+  ({
+    busy: problem.status === 503 ? 'is overloaded (503)' : `had a problem on Google’s side (${problem.status})`,
+    limit: 'is at its free per-minute limit',
+    quota: 'has used up today’s free allowance',
+    model: problem.status === 404 ? 'isn’t available' : 'has no free allowance on this key',
+    timeout: 'took too long to answer',
+    network: 'couldn’t be reached',
+    blocked: 'declined it for safety reasons',
+    too_long: 'found it too long for one answer',
+    bad_response: 'gave an answer that couldn’t be used',
+    bad_request: `refused the request (${problem.status})`,
+  })[problem.code] ?? problem.message;
+
+/**
+ * One error for a request no model asked could answer, named for the nearest
+ * way back: overloaded or at a per-minute limit (ask again soon), slow or out
+ * of reach (try again), today's allowance (tomorrow), answers that couldn't be
+ * used, then no model open to this key at all.
+ */
+function turnedAway(problems) {
+  if (!problems.length) return new ProviderError('Gemini', 'model', 'No Gemini “flash” model is open to this key.');
+  if (problems.length === 1) return problems[0];
+  const each = problems.map((problem) => `${problem.model} ${awayWords(problem)}`);
+  const said = `${each.slice(0, -1).join(', ')} and ${each.at(-1)}`;
+  const coded = (...codes) => problems.filter((problem) => codes.includes(problem.code));
+  const soon = coded('busy', 'limit');
+  if (soon.length) {
+    const busy = soon.some((problem) => problem.code === 'busy');
+    return new ProviderError('Gemini', busy ? 'busy' : 'limit', `Gemini couldn’t answer just now: ${said}.${busy ? BUSY_WHY : ''}`, { status: soon[0].status, retryAfterMs: Math.min(...soon.map((problem) => problem.retryAfterMs || 20_000)) });
+  }
+  const slow = coded('timeout', 'network');
+  if (slow.length) return new ProviderError('Gemini', slow[0].code, `Gemini couldn’t answer just now: ${said}.`);
+  if (coded('quota').length) return new ProviderError('Gemini', 'quota', `Gemini’s free daily allowance is used up (${said}). It resets at midnight Pacific time (about 1:30 pm India time).`, { status: 429, untilReset: true });
+  const unusable = coded('blocked', 'too_long', 'bad_response', 'bad_request');
+  if (unusable.length) return new ProviderError('Gemini', unusable.every((problem) => problem.code === unusable[0].code) ? unusable[0].code : 'bad_response', `No Gemini model gave a usable answer: ${said}.`, { status: unusable[0].status });
+  return new ProviderError('Gemini', 'model', `No Gemini model would answer: ${said}.`, { status: problems.at(-1).status });
+}
 
 /** JSON-Schema-like (lowercase types) to the Schema object Gemini's responseSchema takes. */
 export function toGeminiSchema(schema) {
@@ -59,24 +146,41 @@ export function toGeminiSchema(schema) {
   return out;
 }
 
-/** Ranks Gemini models for this work: the newest general “flash” model first, then “flash-lite”, never image, audio or live ones. */
+/**
+ * Ranks Gemini models for this work: general “flash” models, never image,
+ * audio or live ones. Newest first, each Flash followed by its Flash-Lite:
+ * the Lite model has its own capacity and allowance, so when a Flash model is
+ * overloaded the next one asked is really another model. Previews, dated
+ * snapshots and Google's “latest” names (copies of models listed already)
+ * come last.
+ */
 export function rankModels(names) {
   const usable = names
     .map((name) => name.replace(/^models\//, ''))
     .filter((name) => /^gemini-/.test(name) && /flash/.test(name) && !/(image|tts|audio|live|transcribe|embedding|vision|robotics|computer|native|exp-\d|thinking)/.test(name));
   const version = (name) => Number(/gemini-(\d+(?:\.\d+)?)/.exec(name)?.[1] ?? 0);
-  const rank = (name) => (name.includes('lite') ? 1 : 0) * 1000 + (name.includes('preview') ? 1 : 0) * 100 - version(name) * 10 + (/-\d{3}$|-\d{2}-\d{2}/.test(name) ? 1 : 0);
-  return [...new Set(usable)].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  const tier = (name) => (/-latest$/.test(name) ? 3 : /-\d{3}$|-\d{2}-\d{2,4}$/.test(name) ? 2 : /preview/.test(name) ? 1 : 0);
+  const lite = (name) => (name.includes('lite') ? 1 : 0);
+  return [...new Set(usable)].sort((a, b) => tier(a) - tier(b) || version(b) - version(a) || lite(a) - lite(b) || a.localeCompare(b));
 }
 
-function geminiProblem(status, data, raw) {
+/** Gemini's answer to a failed request as a ProviderError, marked with the model that gave it. */
+function geminiProblem(status, data, raw, model = '') {
+  const problem = describeProblem(status, data, raw, model || 'the model');
+  problem.model = model;
+  return problem;
+}
+
+function describeProblem(status, data, raw, model) {
   const error = data?.error ?? {};
   const message = String(error.message ?? raw ?? '').slice(0, 400);
   const details = Array.isArray(error.details) ? error.details : [];
+  const everything = `${error.status ?? ''} ${message} ${JSON.stringify(details)}`;
   const retry = details.find((item) => String(item['@type'] ?? '').includes('RetryInfo'))?.retryDelay;
   const retryMs = retry ? Math.ceil(parseFloat(retry) * 1000) : 0;
   const violations = details.flatMap((item) => item.violations ?? []);
-  if (status === 400 && /api key not valid|API_KEY_INVALID/i.test(message)) return new ProviderError('Gemini', 'key', 'Google doesn’t accept this Gemini API key. Check it in Settings → Integrations.', { status });
+  if (status >= 400 && status < 500 && /api key (not valid|expired|invalid)|API_KEY_INVALID|API_KEY_EXPIRED/i.test(everything)) return new ProviderError('Gemini', 'key', 'Google doesn’t accept this Gemini API key. Check it in Settings → Integrations.', { status });
+  if (status === 400 && /FAILED_PRECONDITION|location is not supported|enable billing/i.test(everything)) return new ProviderError('Gemini', 'account', `Google won’t serve this Gemini key from here: ${message}`, { status });
   if (status === 401 || status === 403) {
     if (/not available|not supported|free tier/i.test(message)) return new ProviderError('Gemini', 'model', `This Gemini model isn’t open to this key: ${message}`, { status });
     return new ProviderError('Gemini', 'key', `Google refused the Gemini key (${status}): ${message}`, { status });
@@ -87,17 +191,71 @@ function geminiProblem(status, data, raw) {
     if (zero) return new ProviderError('Gemini', 'model', 'This Gemini model has no free allowance on this key.', { status });
     const daily = violations.some((item) => /PerDay/i.test(String(item.quotaId ?? ''))) || /per day|daily/i.test(message);
     if (daily) return new ProviderError('Gemini', 'quota', 'Gemini’s free daily allowance is used up. It resets at midnight Pacific time (about 1:30 pm India time).', { status, untilReset: true });
-    return new ProviderError('Gemini', 'limit', 'Gemini’s free per-minute limit was reached.', { status, retryAfterMs: Math.max(retryMs, 15_000) });
+    return new ProviderError('Gemini', 'limit', `Gemini’s free per-minute limit was reached (${model}).`, { status, retryAfterMs: Math.max(retryMs, 15_000) });
   }
-  if (status >= 500) return new ProviderError('Gemini', 'busy', `Gemini had a problem (${status}). Trying again shortly.`, { status, retryAfterMs: 20_000 });
+  // 503 is Google shedding load (“The model is overloaded”); other 5xx answers are passing faults on its side. Both pass.
+  if (status === 503) return new ProviderError('Gemini', 'busy', `Gemini is overloaded right now (${model} answered 503).${BUSY_WHY}`, { status, retryAfterMs: 20_000 });
+  if (status >= 500) return new ProviderError('Gemini', 'busy', `Gemini had a problem on Google’s side (${model} answered ${status}).`, { status, retryAfterMs: 20_000 });
+  if (status === 413 || (status === 400 && /token count|exceeds the maximum|too long|too large/i.test(message))) return new ProviderError('Gemini', 'too_long', `The request was too long for ${model}.`, { status });
   return new ProviderError('Gemini', 'bad_request', `Gemini refused the request (${status}): ${message}`, { status });
 }
+
+/** Finish reasons that mean Google stopped the answer for safety. */
+const SAFETY_STOP = /SAFETY|PROHIBITED|BLOCKLIST|SPII/;
+
+/** JSON from a model's text: as given, without a code fence, or the outermost object or list when a sentence wraps it. `undefined` when there's none. */
+function parseJson(text) {
+  const cleaned = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const start = cleaned.search(/[[{]/);
+    const end = Math.max(cleaned.lastIndexOf('}'), cleaned.lastIndexOf(']'));
+    if (start < 0 || end <= start) return undefined;
+    try {
+      return JSON.parse(cleaned.slice(start, end + 1));
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+/** Whether JSON has the shape a request asked for: the same kind of value, with every required field. */
+function fitsSchema(value, schema) {
+  const type = String(schema?.type ?? '').toLowerCase();
+  if (type === 'array') return Array.isArray(value);
+  if (type !== 'object') return true;
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && (schema.required ?? []).every((key) => key in value);
+}
+
+/** A model's answer as { text, data, model, usage }, or a ProviderError saying why it can't be used. */
+function readAnswer(data, schema, model) {
+  const unusable = (code, message) => Object.assign(new ProviderError('Gemini', code, message), { model });
+  if (data?.promptFeedback?.blockReason) throw unusable('blocked', `Gemini declined to read this (${data.promptFeedback.blockReason}).`);
+  const candidate = data?.candidates?.[0];
+  const finish = String(candidate?.finishReason ?? '');
+  const text = (candidate?.content?.parts ?? []).filter((part) => typeof part.text === 'string' && !part.thought).map((part) => part.text).join('');
+  if (SAFETY_STOP.test(finish)) throw unusable('blocked', `Gemini stopped for safety reasons (${finish}).`);
+  if (finish === 'MAX_TOKENS') throw unusable('too_long', 'Gemini’s answer ran past its length limit.');
+  if (finish && finish !== 'STOP' && finish !== 'FINISH_REASON_UNSPECIFIED') throw unusable('bad_response', `Gemini stopped before finishing its answer (${finish}).`);
+  if (!text.trim()) throw unusable('bad_response', 'Gemini gave an empty answer.');
+  const usage = { input: data?.usageMetadata?.promptTokenCount ?? 0, output: (data?.usageMetadata?.candidatesTokenCount ?? 0) + (data?.usageMetadata?.thoughtsTokenCount ?? 0) };
+  if (!schema) return { text, data: null, model, usage };
+  const value = parseJson(text);
+  if (value === undefined) throw unusable('bad_response', 'Gemini’s answer wasn’t valid JSON.');
+  if (!fitsSchema(value, schema)) throw unusable('bad_response', 'Gemini’s answer left out parts it was asked for.');
+  return { text, data: value, model, usage };
+}
+
+/** Google's list of models for each key, kept so requests go on when the list can't be had. Per fetch function, so tests stay apart. */
+const lists = new WeakMap();
 
 export function gemini({ key, model = '', prefer = '', fetchImpl = globalThis.fetch, base = GEMINI_BASE } = {}) {
   if (!key) throw new ProviderError('Gemini', 'key', 'Add a Gemini API key in Settings → Integrations (free from Google AI Studio).');
   const headers = { 'x-goog-api-key': key, 'content-type': 'application/json' };
-  // A model chosen in Settings is used alone; otherwise the best free one, starting with the last that worked.
-  let candidates = model ? [model] : null;
+  const listKey = `${base} ${crypto.createHash('sha256').update(key).digest('hex').slice(0, 16)}`;
+  // A model chosen in Settings is asked first, then the best free ones in rankModels' order.
+  let candidates = null;
 
   async function listModels() {
     const { response, data, raw } = await request('Gemini', fetchImpl, `${base}/models?pageSize=1000`, { headers }, 20_000);
@@ -105,60 +263,86 @@ export function gemini({ key, model = '', prefer = '', fetchImpl = globalThis.fe
     return (data?.models ?? []).filter((item) => (item.supportedGenerationMethods ?? []).includes('generateContent')).map((item) => item.name);
   }
 
+  /**
+   * The models to ask, in order. When Google's list can't be had just then:
+   * the last list this server saw for the key, or else the model last used
+   * (`prefer`) and Google's “latest” names.
+   */
   async function models() {
-    if (!candidates) {
-      candidates = rankModels(await listModels());
-      if (prefer && candidates.includes(prefer)) candidates = [prefer, ...candidates.filter((item) => item !== prefer)];
-      if (!candidates.length) throw new ProviderError('Gemini', 'model', 'No Gemini “flash” model is open to this key.');
+    if (candidates) return candidates;
+    let ranked;
+    try {
+      ranked = rankModels(await listModels());
+      if (!lists.has(fetchImpl)) lists.set(fetchImpl, new Map());
+      lists.get(fetchImpl).set(listKey, ranked);
+    } catch (error) {
+      if (!(error instanceof ProviderError) || STOP_AT_ONCE.has(error.code)) throw error;
+      ranked = lists.get(fetchImpl)?.get(listKey) ?? [prefer, ...FALLBACK_MODELS].filter(Boolean);
     }
+    candidates = [...new Set([model, ...ranked].filter(Boolean))];
+    if (!candidates.length) throw new ProviderError('Gemini', 'model', 'No Gemini “flash” model is open to this key.');
     return candidates;
+  }
+
+  /** Asks one model, within `ms`; resolves to its answer or throws why it couldn't be had or used. */
+  async function ask(name, body, schema, ms) {
+    const { response, data, raw } = await request('Gemini', fetchImpl, `${base}/models/${encodeURIComponent(name)}:generateContent`, { method: 'POST', headers, body }, ms);
+    if (!response.ok) throw geminiProblem(response.status, data, raw, name);
+    return readAnswer(data, schema, name);
   }
 
   /**
    * One request. `schema` asks for JSON in that shape; `parts` may carry an
-   * image. Resolves to { data, text, model, usage }. When a model turns out
-   * to have no free allowance, the next one is tried.
+   * image. Resolves to { data, text, model, usage, skipped }: `skipped` names
+   * the models that couldn't answer first. Whatever stops a model answering
+   * (overloaded, a limit, no allowance, too slow, out of reach, blocked, an
+   * empty, cut-off or broken answer, a refused request), the next model is
+   * asked, up to six, while there's time left for a whole answer within
+   * `timeout`; each model gets `attempt` of it at most. Only a refused key
+   * stops at once. `avoid` (model → time, from the run) lists models that
+   * failed lately; they're asked last. When no model answers, the error says
+   * why, with `rests` (each failed model → until when to ask it last) and
+   * `untried` (models not asked yet that might answer now).
    */
-  async function generate({ system = '', prompt = '', parts = null, schema = null, temperature = 0.2, maxTokens = 32_768, timeout = 45_000 } = {}) {
-    const body = {
+  async function generate({ system = '', prompt = '', parts = null, schema = null, temperature = 0.2, maxTokens = 32_768, timeout = 45_000, attempt = timeout, avoid = null } = {}) {
+    const body = JSON.stringify({
       ...(system && { systemInstruction: { parts: [{ text: system }] } }),
       contents: [{ role: 'user', parts: parts ?? [{ text: prompt }] }],
       generationConfig: { temperature, maxOutputTokens: maxTokens, ...(schema && { responseMimeType: 'application/json', responseSchema: toGeminiSchema(schema) }) },
-    };
+    });
     const list = await models();
-    let lastError = null;
-    for (const name of [...list]) {
-      const { response, data, raw } = await request('Gemini', fetchImpl, `${base}/models/${encodeURIComponent(name)}:generateContent`, { method: 'POST', headers, body: JSON.stringify(body) }, timeout);
-      if (!response.ok) {
-        lastError = geminiProblem(response.status, data, raw);
-        // Free allowances are per model: when one model has none (or none left today), the next one may.
-        if ((lastError.code === 'model' || lastError.code === 'quota') && !model) {
-          candidates = candidates.filter((item) => item !== name);
-          continue;
-        }
-        throw lastError;
-      }
-      if (data?.promptFeedback?.blockReason) throw new ProviderError('Gemini', 'blocked', `Gemini declined to read this (${data.promptFeedback.blockReason}).`);
-      const candidate = data?.candidates?.[0];
-      const finish = candidate?.finishReason ?? '';
-      const text = (candidate?.content?.parts ?? []).filter((part) => typeof part.text === 'string' && !part.thought).map((part) => part.text).join('');
-      if (finish === 'SAFETY' || finish === 'PROHIBITED_CONTENT' || finish === 'BLOCKLIST') throw new ProviderError('Gemini', 'blocked', `Gemini stopped for safety reasons (${finish}).`);
-      if (finish === 'MAX_TOKENS') throw new ProviderError('Gemini', 'too_long', 'Gemini’s answer ran past its length limit.');
-      const usage = { input: data?.usageMetadata?.promptTokenCount ?? 0, output: (data?.usageMetadata?.candidatesTokenCount ?? 0) + (data?.usageMetadata?.thoughtsTokenCount ?? 0) };
-      if (!schema) return { text, data: null, model: name, usage };
-      const cleaned = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+    const started = Date.now();
+    const order = askOrder(list, avoid, started);
+    const failed = [];
+    for (const name of order) {
+      if (failed.length >= MODELS_PER_REQUEST) break;
+      const left = timeout - (Date.now() - started);
+      // A model that failed fast leaves time for the next. After a slow failure there may not be time for a whole answer: the caller asks again in a moment, starting with a model not asked yet.
+      if (failed.length && left < Math.min(attempt, timeout * 0.6)) break;
       try {
-        return { text, data: JSON.parse(cleaned), model: name, usage };
-      } catch {
-        throw new ProviderError('Gemini', 'bad_response', 'Gemini’s answer wasn’t valid JSON.');
+        const answer = await ask(name, body, schema, Math.min(left, attempt));
+        resting.delete(name);
+        return { ...answer, skipped: failed.map((problem) => ({ model: problem.model, why: awayWords(problem) })) };
+      } catch (error) {
+        if (!(error instanceof ProviderError)) throw error;
+        error.model ||= name;
+        if (STOP_AT_ONCE.has(error.code)) throw error;
+        resting.set(name, restUntil(error));
+        if (error.code === 'model' || error.code === 'quota') candidates = candidates.filter((item) => item !== name);
+        failed.push(error);
       }
     }
-    throw lastError ?? new ProviderError('Gemini', 'model', 'No Gemini model answered.');
+    const asked = new Set(failed.map((problem) => problem.model));
+    const error = turnedAway(failed);
+    error.rests = Object.fromEntries(failed.map((problem) => [problem.model, restUntil(problem, started)]));
+    error.untried = order.filter((name) => !asked.has(name) && !restLeft(name, avoid, started)).length;
+    throw error;
   }
 
+  /** A short request to check the key; says which model answered, and which couldn't first. */
   async function test() {
-    const result = await generate({ prompt: 'Reply with the JSON {"ok": true}.', schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] }, maxTokens: 256, timeout: 30_000 });
-    return { model: result.model };
+    const result = await generate({ prompt: 'Reply with the JSON {"ok": true}.', schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] }, maxTokens: 4_096, timeout: 30_000, attempt: 12_000 });
+    return { model: result.model, ...(result.skipped.length && { skipped: result.skipped }) };
   }
 
   return { generate, test, models, listModels };
@@ -206,6 +390,7 @@ export function serpapi({ key, fetchImpl = globalThis.fetch, base = 'https://ser
     if (response.status === 401 || /invalid api key/i.test(message)) throw new ProviderError('SerpApi', 'key', 'SerpApi doesn’t accept this key. Check it in Settings → Integrations.', { status: response.status });
     if (/run out of searches|plan.*limit|exceeded/i.test(message)) throw new ProviderError('SerpApi', 'quota', 'SerpApi’s free searches for this month are used up.', { status: response.status, untilReset: true });
     if (response.status === 429) throw new ProviderError('SerpApi', 'limit', 'SerpApi asked to slow down.', { status: 429, retryAfterMs: 30_000 });
+    if (response.status >= 500) throw new ProviderError('SerpApi', 'busy', `SerpApi had a problem (${response.status}).`, { status: response.status, retryAfterMs: 20_000 });
     if (!response.ok && !/hasn't returned any results|no results/i.test(message)) throw new ProviderError('SerpApi', 'bad_request', `SerpApi refused the search (${response.status}): ${message}`, { status: response.status });
     return data ?? {};
   };

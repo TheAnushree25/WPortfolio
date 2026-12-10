@@ -79,7 +79,9 @@ export async function researchSettingsCard() {
       results.replaceChildren(
         ...KEYS.filter((key) => out[key.id]).map((key) => {
           const result = out[key.id];
-          return notice(result.ok ? `${key.label}: works${result.model ? ` (model ${result.model})` : ''}${result.left !== undefined && result.left !== null ? `, ${result.left} searches left this month` : ''}.` : `${key.label}: ${result.message}`, { kind: result.ok ? 'success' : 'danger', glyph: result.ok ? 'checkCircle' : 'alertCircle' });
+          // Models that couldn't answer before the one that did, e.g. “gemini-x is overloaded (503)”.
+          const skipped = (result.skipped ?? []).map((item) => `${item.model} ${item.why}`).join('; ');
+          return notice(result.ok ? `${key.label}: works${result.model ? ` (model ${result.model}${skipped ? `, because ${skipped}` : ''})` : ''}${result.left !== undefined && result.left !== null ? `, ${result.left} searches left this month` : ''}.` : `${key.label}: ${result.message}`, { kind: result.ok ? 'success' : 'danger', glyph: result.ok ? 'checkCircle' : 'alertCircle' });
         }),
       );
       if (!Object.keys(out).length) results.replaceChildren(notice('No keys saved yet.', { glyph: 'info' }));
@@ -125,7 +127,7 @@ export async function researchSettingsCard() {
           'div.card-body.stack',
           h('p.small.muted', `The Details page looks businesses up with three free services. Make a free account with each and paste its key. Keys are stored ${session.hosted ? 'sealed in the admin’s database' : 'in the admin’s own data on this computer'} and never shown again in full.`),
           ...keyRows,
-          field('Gemini model', model, 'Leave empty: the admin picks the best free model, and moves to another when one’s daily allowance runs out.'),
+          field('Gemini model', model, 'Leave empty: the admin picks the best free model. A model named here is asked first. Whenever a model can’t answer (busy, at a limit, out of today’s allowance, or with an answer that can’t be used), another free model is asked.'),
           h('div.row.wrap', save, testButton),
           results,
         ),

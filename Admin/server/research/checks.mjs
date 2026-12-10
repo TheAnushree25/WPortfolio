@@ -161,8 +161,16 @@ export async function checkMaps(input, anchors, serp) {
   }
   if (!match) return { found: false, query, candidates: listings.length, names: listings.slice(0, 4).map((item) => `${item.title}, ${item.address}`) };
   const out = { found: true, query, matchedBy, listing: match, candidates: listings.length, reviews: null };
+  let reviews = null;
   if (match.dataId) {
-    const { reviews } = await serp.reviews(match.dataId);
+    try {
+      ({ reviews } = await serp.reviews(match.dataId));
+    } catch (error) {
+      // The listing is found already: a reviews search that fails leaves out the reviews, not the listing.
+      out.reviewsProblem = String(error?.message ?? error);
+    }
+  }
+  if (reviews) {
     const recent = reviews.slice(0, 10);
     const fiveStar = recent.filter((item) => item.rating === 5);
     out.reviews = {
